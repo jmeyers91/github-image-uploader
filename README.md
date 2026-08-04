@@ -13,6 +13,10 @@ screenshots public.
 This closes that gap: one command turns a markdown file full of local image paths into a
 posted comment with the images inline.
 
+Working in Jira instead? [jira-image-uploader](https://github.com/jmeyers91/jira-image-uploader)
+is this tool's twin — same idea, far less nonsense, because Jira actually has an
+attachments API.
+
 > **Unofficial.** GitHub has no public API for attachments. This drives the same endpoints
 > the web UI uses, which are undocumented and can change without notice. It works today;
 > it is not something GitHub supports or has promised to keep stable. See
