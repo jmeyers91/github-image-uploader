@@ -1,0 +1,1354 @@
+#!/usr/bin/env python3
+"""github-image-uploader — attach images to GitHub PRs/comments/reviews programmatically.
+
+Drives GitHub's undocumented web-UI attachment upload flow (the one drag-and-drop uses),
+which is the only mechanism that is simultaneously private and renders inline.
+
+See docs/2_revised_plan.md for the protocol and threat model.
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+# ---------------------------------------------------------------- exit codes
+
+EX_OK = 0
+EX_FAIL = 1        # upload / network failure
+EX_USAGE = 2       # usage / config error
+EX_AUTH = 3        # authentication failure
+EX_POLICY = 4      # validation rejection (path confinement, type, size)
+
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+
+CONFIG_DIR = Path(os.environ.get("GIU_HOME", Path.home() / ".github-image-uploader"))
+CONFIG_PATH = CONFIG_DIR / "config.json"
+CACHE_PATH = CONFIG_DIR / "cache.json"
+CACHE_TTL = 60 * 60 * 24 * 30          # 30 days
+MAX_BYTES = 10 * 1024 * 1024           # GitHub's image cap
+HTTP_TIMEOUT = 30
+OP_TIMEOUT = 25
+
+CSRF_MIN, CSRF_MAX = 40, 200
+
+
+class Fail(Exception):
+    def __init__(self, msg: str, code: int = EX_FAIL):
+        super().__init__(msg)
+        self.code = code
+
+
+# ---------------------------------------------------------------- secrets
+
+class Secret:
+    """Wraps a credential so it cannot be printed by accident.
+
+    The raw value is reachable only through .reveal(), which should be called at
+    exactly one site (header construction).
+    """
+    __slots__ = ("_v",)
+
+    def __init__(self, v: str):
+        self._v = v
+
+    def reveal(self) -> str:
+        return self._v
+
+    def __len__(self) -> int:
+        return len(self._v)
+
+    def __repr__(self) -> str:
+        return f"<redacted len={len(self._v)}>"
+
+    __str__ = __repr__
+
+    def __format__(self, spec: str) -> str:
+        return repr(self)
+
+
+# ---------------------------------------------------------------- http
+
+class Http:
+    """Minimal HTTP client with a real cookie jar, browser UA, and hard timeouts.
+
+    _gh_sess rotates on nearly every GitHub response, so the jar is updated from
+    every Set-Cookie.
+    """
+
+    SESSION_COOKIES = ("user_session", "__Host-user_session_same_site")
+
+    def __init__(self, session: Secret, verbose: bool = False):
+        # The session cookies are never stored in the jar; they are injected at
+        # serialization time from the single Secret. Storing a sentinel let a
+        # server-set value de-sync the two.
+        self.jar: dict[str, str] = {"logged_in": "yes"}
+        self._session = session
+        self.verbose = verbose
+
+    def cookie_header(self) -> str:
+        raw = self._session.reveal()
+        parts = [f"{k}={v}" for k, v in self.jar.items()
+                 if k not in self.SESSION_COOKIES]
+        parts += [f"{k}={raw}" for k in self.SESSION_COOKIES]
+        return "; ".join(parts)
+
+    def _absorb(self, resp, url: str) -> None:
+        # Only absorb cookies from GitHub. The storage host is a third party and
+        # must never be able to rewrite the session jar.
+        if urllib.parse.urlsplit(url).netloc not in ("github.com", "www.github.com"):
+            return
+        for hdr in resp.headers.get_all("Set-Cookie") or []:
+            nv = hdr.split(";", 1)[0]
+            if "=" not in nv:
+                continue
+            name, val = nv.split("=", 1)
+            name = name.strip()
+            if name and val and name not in self.SESSION_COOKIES:
+                self.jar[name] = val
+
+    def request(self, method: str, url: str, *, headers=None, body=None,
+                content_type=None, send_cookies=True, allow_redirects=True):
+        headers = dict(headers or {})
+        headers.setdefault("User-Agent", UA)
+        if send_cookies:
+            headers["Cookie"] = self.cookie_header()
+        if content_type:
+            headers["Content-Type"] = content_type
+        req = urllib.request.Request(url, data=body, method=method, headers=headers)
+
+        class SameHostOnly(urllib.request.HTTPRedirectHandler):
+            """urllib copies the Cookie header across redirects, including to other
+            hosts and to plain http. That would leak a full-account credential to an
+            arbitrary origin, so cross-host and non-https redirects are refused."""
+
+            def redirect_request(self, req_, fp, code, msg, hdrs, newurl):
+                if not allow_redirects:
+                    return None
+                old, new = urllib.parse.urlsplit(req_.full_url), urllib.parse.urlsplit(newurl)
+                if new.scheme != "https" or new.netloc != old.netloc:
+                    raise Fail(
+                        f"refusing to follow a redirect from {old.netloc} to "
+                        f"{new.scheme}://{new.netloc} — the session cookie would be "
+                        f"sent to another origin")
+                if new.path.startswith(("/login", "/session")):
+                    raise Fail("the GitHub session cookie is expired or invalid — "
+                               "GitHub redirected to the login page.\n  Fix: copy a "
+                               "fresh user_session cookie into the configured "
+                               "credential source.", EX_AUTH)
+                return super().redirect_request(req_, fp, code, msg, hdrs, newurl)
+
+        opener = urllib.request.build_opener(SameHostOnly)
+        try:
+            resp = opener.open(req, timeout=HTTP_TIMEOUT)
+            data = resp.read()
+            self._absorb(resp, url)
+            if self.verbose:
+                print(f"  [http] {method} {url.split('?')[0]} -> {resp.status} "
+                      f"({len(data)} bytes)", file=sys.stderr)
+            return resp.status, dict(resp.headers), data, resp.geturl()
+        except urllib.error.HTTPError as e:
+            data = e.read()
+            self._absorb(e, url)
+            if e.code in (429, 503):
+                wait = e.headers.get("Retry-After")
+                raise Fail(
+                    f"GitHub rate-limited this request ({e.code})"
+                    + (f"; Retry-After: {wait}s" if wait else "")
+                    + ".\n  These are web endpoints with no documented rate limit — "
+                      "back off before retrying.") from None
+            if self.verbose:
+                print(f"  [http] {method} {url.split('?')[0]} -> {e.code} "
+                      f"({len(data)} bytes)", file=sys.stderr)
+            return e.code, dict(e.headers), data, url
+        except urllib.error.URLError as e:
+            raise Fail(f"network error contacting {urllib.parse.urlsplit(url).netloc}: "
+                       f"{e.reason}") from None
+        except TimeoutError:
+            raise Fail(f"timed out after {HTTP_TIMEOUT}s contacting "
+                       f"{urllib.parse.urlsplit(url).netloc}") from None
+
+
+def multipart(fields: list[tuple[str, str]],
+              files: list[tuple[str, str, bytes, str]] | None = None) -> tuple[bytes, str]:
+    """Build a multipart/form-data body. Field order is preserved (S3 requires it)."""
+    boundary = "----giu" + uuid.uuid4().hex
+    out = bytearray()
+    for name, value in fields:
+        out += f"--{boundary}\r\n".encode()
+        out += f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+        out += str(value).encode() + b"\r\n"
+    for name, filename, data, ctype in (files or []):
+        # Filenames come from the filesystem and may contain quotes or CRLF, which
+        # would inject arbitrary parts into the request body.
+        if any(c in filename for c in '"\r\n'):
+            raise Fail(f"refusing to upload a file whose name contains a quote or "
+                       f"newline: {filename!r}", EX_POLICY)
+        out += f"--{boundary}\r\n".encode()
+        out += (f'Content-Disposition: form-data; name="{name}"; '
+                f'filename="{filename}"\r\n').encode()
+        out += f"Content-Type: {ctype}\r\n\r\n".encode()
+        out += data + b"\r\n"
+    out += f"--{boundary}--\r\n".encode()
+    return bytes(out), f"multipart/form-data; boundary={boundary}"
+
+
+# ---------------------------------------------------------------- config / profiles
+
+DEFAULT_CONFIG = {
+    "default_profile": "default",
+    "profiles": {
+        "default": {
+            "repos": ["*/*"],
+            "expected_login": None,
+            "scrape_page": None,
+            "credential": {"env": "GIU_USER_SESSION", "op": None},
+        }
+    },
+}
+
+
+def load_config() -> dict:
+    if not CONFIG_PATH.exists():
+        return DEFAULT_CONFIG
+    try:
+        cfg = json.loads(CONFIG_PATH.read_text())
+    except json.JSONDecodeError as e:
+        raise Fail(f"{CONFIG_PATH} is not valid JSON: {e}", EX_USAGE)
+    if "profiles" not in cfg or not isinstance(cfg["profiles"], dict) or not cfg["profiles"]:
+        raise Fail(f"{CONFIG_PATH} has no 'profiles' object", EX_USAGE)
+    return cfg
+
+
+def _specificity(pattern: str) -> tuple[int, int]:
+    """More literal characters and fewer wildcards = more specific."""
+    return (-pattern.count("*") - pattern.count("?"), len(pattern))
+
+
+def resolve_profile(cfg: dict, repo: str, explicit: str | None) -> tuple[str, dict]:
+    profiles = cfg["profiles"]
+    if explicit:
+        if explicit not in profiles:
+            raise Fail(f"no such profile: {explicit} "
+                       f"(have: {', '.join(sorted(profiles))})", EX_USAGE)
+        prof = profiles[explicit]
+        pats = prof.get("repos") or []
+        if pats and not any(fnmatch.fnmatch(repo.lower(), p.lower()) for p in pats):
+            print(f"warning: profile '{explicit}' does not list {repo} "
+                  f"(patterns: {', '.join(pats)}) — using it anyway because "
+                  f"--profile was explicit", file=sys.stderr)
+        return explicit, prof
+
+    matches = []
+    for name, prof in profiles.items():
+        for pat in prof.get("repos") or []:
+            if fnmatch.fnmatch(repo.lower(), pat.lower()):
+                matches.append((_specificity(pat), name))
+                break
+    if matches:
+        matches.sort(reverse=True)
+        best = matches[0][0]
+        tied = sorted({n for s, n in matches if s == best})
+        if len(tied) > 1:
+            raise Fail(f"{repo} matches profiles {', '.join(tied)} equally; "
+                       f"pass --profile to disambiguate", EX_USAGE)
+        return tied[0], profiles[tied[0]]
+
+    dflt = cfg.get("default_profile")
+    if dflt and dflt in profiles:
+        return dflt, profiles[dflt]
+    raise Fail(f"no profile matches {repo} and no usable default_profile is set "
+               f"in {CONFIG_PATH}", EX_USAGE)
+
+
+def load_credential(profile: dict, profile_name: str) -> Secret:
+    cred = profile.get("credential") or {}
+
+    # The env path is opt-in per profile, and deliberately so. In normal use the
+    # 1Password biometric prompt is the only human checkpoint between an agent and
+    # permanent publication — uploading cannot be undone. Exporting an env var
+    # should not be enough to remove that gate; editing config is.
+    env_name = cred.get("env")
+    if env_name and os.environ.get(env_name):
+        if not cred.get("allow_env"):
+            raise Fail(
+                f"{env_name} is set, but profile '{profile_name}' does not allow the "
+                f"environment credential path.\n"
+                f"  Reading the cookie from the environment removes the interactive "
+                f"approval step that stands between an unattended agent and permanent, "
+                f"irrevocable publication.\n"
+                f"  To allow it deliberately, add \"allow_env\": true to the profile's "
+                f"credential block in {CONFIG_PATH}.", EX_AUTH)
+        return Secret(os.environ[env_name].strip())
+
+    op = cred.get("op")
+    if not op:
+        raise Fail(
+            f"profile '{profile_name}' has no credential source. Set "
+            f"{env_name or 'GIU_USER_SESSION'} in the environment, or add a "
+            f"credential.op entry to {CONFIG_PATH}.", EX_USAGE)
+
+    item, account = op.get("item"), op.get("account")
+    if not item:
+        raise Fail(f"profile '{profile_name}' credential.op has no 'item'", EX_USAGE)
+    cmd = ["op", "read"]
+    if account:
+        cmd += ["--account", account]
+    cmd += [item]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=OP_TIMEOUT)
+    except FileNotFoundError:
+        raise Fail("the 1Password CLI ('op') is not installed or not on PATH", EX_AUTH)
+    except subprocess.TimeoutExpired:
+        raise Fail(
+            f"1Password timed out after {OP_TIMEOUT}s. It is almost certainly waiting on "
+            f"a biometric prompt nobody answered.\n"
+            f"  Fix: unlock the 1Password desktop app and approve the prompt, or set "
+            f"{env_name or 'GIU_USER_SESSION'} for non-interactive use.", EX_AUTH)
+    if p.returncode != 0:
+        err = (p.stderr or "").strip()
+        if "not signed in" in err or "authorization" in err.lower():
+            raise Fail(
+                f"1Password account '{account or 'default'}' is not signed in.\n"
+                f"  Fix: unlock the 1Password desktop app (Settings -> Developer -> "
+                f"'Integrate with 1Password CLI').", EX_AUTH)
+        if "isn't an item" in err or "not found" in err.lower():
+            raise Fail(f"1Password item not found: {item}\n"
+                       f"  Fix: check the path in {CONFIG_PATH}.", EX_USAGE)
+        raise Fail(f"op read failed: {err}", EX_AUTH)
+    val = p.stdout.strip()
+    if not val:
+        raise Fail(f"1Password returned an empty value for {item}", EX_AUTH)
+    return Secret(val)
+
+
+# ---------------------------------------------------------------- github rest
+
+def rest_token() -> str | None:
+    for var in ("GITHUB_TOKEN", "GH_TOKEN"):
+        if os.environ.get(var):
+            return os.environ[var]
+    try:
+        p = subprocess.run(["gh", "auth", "token"], capture_output=True,
+                           text=True, timeout=15)
+        if p.returncode == 0 and p.stdout.strip():
+            return p.stdout.strip()
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def rest(path: str) -> dict:
+    tok = rest_token()
+    if not tok:
+        raise Fail("no GitHub API token available. Set GITHUB_TOKEN or run "
+                   "'gh auth login' — the repository id comes from the REST API.",
+                   EX_AUTH)
+    req = urllib.request.Request(
+        f"https://api.github.com{path}",
+        headers={"Authorization": f"Bearer {tok}",
+                 "Accept": "application/vnd.github+json",
+                 "User-Agent": "github-image-uploader"})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise Fail(f"repository not found or not visible to your token: {path}",
+                       EX_USAGE) from None
+        if e.code in (401, 403):
+            raise Fail(f"GitHub API rejected the token ({e.code}) for {path}",
+                       EX_AUTH) from None
+        raise Fail(f"GitHub API error {e.code} for {path}") from None
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise Fail(f"could not reach the GitHub API: {e}") from None
+
+
+def repo_id(repo: str) -> int:
+    return int(rest(f"/repos/{repo}")["id"])
+
+
+def newest_pr_url(repo: str) -> str | None:
+    try:
+        prs = rest(f"/repos/{repo}/pulls?state=all&per_page=1&sort=created&direction=desc")
+    except Fail:
+        return None
+    if prs:
+        return prs[0].get("html_url")
+    return None
+
+
+# ---------------------------------------------------------------- scrape
+
+CSRF_RE = re.compile(
+    r'<input type="hidden" value="([^"]+)" data-csrf="true" '
+    r'class="[^"]*upload-policy[^"]*"')
+REPO_ID_RE = re.compile(r'data-upload-repository-id="(\d+)"')
+
+
+def scrape_token(http: Http, page_url: str, expected_login: str | None) -> tuple[str, set[int]]:
+    status, _, body, final = http.request("GET", page_url)
+    text = body.decode("utf-8", "replace")
+
+    # Authentication is checked BEFORE the 404, because GitHub 404s private pages
+    # for unauthenticated requests — an expired cookie otherwise presents as
+    # "page not found" (exit 2) instead of "refresh your cookie" (exit 3).
+    if "/login" in urllib.parse.urlsplit(final).path or "Sign in to GitHub" in text:
+        raise Fail("the GitHub session cookie is expired or invalid — GitHub served a "
+                   "login page.\n  Fix: copy a fresh user_session cookie into the "
+                   "configured credential source.", EX_AUTH)
+
+    # Positive authentication signal. A bare substring search for the expected login
+    # is not one: the login appears throughout the markup of a page it authored, so
+    # it matches even when served anonymously.
+    m_login = re.search(r'<meta name="user-login" content="([^"]*)"', text)
+    who = m_login.group(1) if m_login else ""
+
+    if status == 404:
+        raise Fail(
+            f"scrape page returned 404: {page_url}\n"
+            f"  Either the page does not exist, or the session cookie is expired — "
+            f"GitHub 404s private pages for unauthenticated requests.\n"
+            f"  Check the URL first, then refresh the cookie.", EX_AUTH)
+    if status != 200:
+        raise Fail(f"scrape page returned HTTP {status}: {page_url}")
+    if not who:
+        raise Fail("the response carries no logged-in user — the session cookie is "
+                   "not authenticating.\n  Fix: copy a fresh user_session cookie into "
+                   "the configured credential source.", EX_AUTH)
+    if expected_login and who.lower() != expected_login.lower():
+        raise Fail(f"session belongs to '{who}', but the profile expects "
+                   f"'{expected_login}'.\n  Fix: correct expected_login in "
+                   f"{CONFIG_PATH}, or point the profile at the right credential.",
+                   EX_AUTH)
+
+    m = CSRF_RE.search(text)
+    if not m:
+        raise Fail(
+            "could not find the upload CSRF token on the scrape page.\n"
+            "  This is the most fragile part of the flow — GitHub has probably changed "
+            "its markup.\n"
+            f"  Page: {page_url}\n"
+            "  Expected: <input type=\"hidden\" value=\"...\" data-csrf=\"true\" "
+            "class=\"...upload-policy...\">")
+    token = m.group(1)
+    if not (CSRF_MIN <= len(token) <= CSRF_MAX):
+        raise Fail(f"scraped CSRF token has implausible length {len(token)}")
+    return token, {int(x) for x in REPO_ID_RE.findall(text)}
+
+
+# ---------------------------------------------------------------- upload
+
+MAGIC = [
+    (b"\x89PNG\r\n\x1a\n", "image/png", ".png"),
+    (b"\xff\xd8\xff", "image/jpeg", ".jpg"),
+    (b"GIF87a", "image/gif", ".gif"),
+    (b"GIF89a", "image/gif", ".gif"),
+]
+
+
+def sniff(data: bytes, path: Path) -> str:
+    for magic, ctype, _ in MAGIC:
+        if data.startswith(magic):
+            return ctype
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    head = data.lstrip()[:8].lower()
+    if head.startswith(b"<?xml") or head.startswith(b"<svg"):
+        raise Fail(f"{path.name}: SVG is not accepted by GitHub's attachment store. "
+                   f"Convert it to PNG first.", EX_POLICY)
+    raise Fail(f"{path.name}: not a recognised image (PNG/JPEG/GIF/WebP only). "
+               f"Content is checked by magic bytes, not file extension.", EX_POLICY)
+
+
+def upload_one(http: Http, csrf: str, rid: int, path: Path, page_url: str,
+               verbose: bool = False) -> str:
+    data = path.read_bytes()
+    if len(data) > MAX_BYTES:
+        raise Fail(f"{path.name}: {len(data)} bytes exceeds GitHub's "
+                   f"{MAX_BYTES // (1024*1024)}MB image cap", EX_POLICY)
+    if not data:
+        raise Fail(f"{path.name}: file is empty", EX_POLICY)
+    ctype = sniff(data, path)
+
+    # --- step 2: policy
+    body, ct = multipart([
+        ("authenticity_token", csrf),
+        ("content_type", ctype),
+        ("name", path.name),
+        ("size", str(len(data))),
+        ("repository_id", str(rid)),
+    ])
+    status, _, raw, _ = http.request(
+        "POST", "https://github.com/upload/policies/assets",
+        headers={"Accept": "application/json",
+                 "X-Requested-With": "XMLHttpRequest",
+                 "Origin": "https://github.com",
+                 "Referer": page_url},
+        body=body, content_type=ct)
+    if status not in (200, 201):
+        snippet = raw[:200].decode("utf-8", "replace")
+        if status in (401, 403):
+            raise Fail(f"GitHub rejected the upload policy request ({status}). The "
+                       f"session may have expired mid-run.\n  {snippet}", EX_AUTH)
+        raise Fail(f"upload policy request failed ({status}) for {path.name}\n  {snippet}")
+    policy = json.loads(raw)
+
+    if policy.get("same_origin"):
+        raise Fail("GitHub routed this upload same-origin, which this tool has never "
+                   "seen and does not implement. Please file a bug with the repo and "
+                   "file that triggered it.")
+
+    # --- step 3: storage
+    fields = [(k, str(v)) for k, v in policy["form"].items()]
+    body, ct = multipart(fields, [("file", path.name, data, ctype)])
+    status, _, raw, _ = http.request("POST", policy["upload_url"], body=body,
+                                     content_type=ct, send_cookies=False)
+    if status not in (200, 201, 204):
+        raise Fail(f"storage upload failed ({status}) for {path.name}: "
+                   f"{raw[:200].decode('utf-8', 'replace')}")
+
+    # --- step 4: finalize.  Only this response's href is real.
+    asset_url = policy["asset_upload_url"]
+    if asset_url.startswith("/"):
+        asset_url = "https://github.com" + asset_url
+    body, ct = multipart([("authenticity_token",
+                           policy["asset_upload_authenticity_token"])])
+    status, _, raw, _ = http.request(
+        "PUT", asset_url,
+        headers={"Accept": "application/json",
+                 "Origin": "https://github.com",
+                 "Referer": page_url},
+        body=body, content_type=ct)
+    if status != 200:
+        raise Fail(f"finalize failed ({status}) for {path.name} — the bytes reached "
+                   f"storage but the asset was never registered, so no usable URL "
+                   f"exists. Re-run to retry.")
+    href = json.loads(raw).get("href")
+    if not href:
+        raise Fail(f"finalize returned no href for {path.name}")
+    return href
+
+
+# ---------------------------------------------------------------- cache
+
+def cache_load() -> dict:
+    try:
+        return json.loads(CACHE_PATH.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def cache_save(cache: dict) -> None:
+    """Merge-then-replace.
+
+    os.replace alone makes the write atomic but does not make load->mutate->save
+    safe: two concurrent runs would each write their own view and one set of
+    entries would be lost. Re-reading and merging immediately before the swap
+    keeps both, which is all this cache needs (entries are immutable).
+    """
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    merged = cache_load()
+    merged.update(cache)
+    tmp = CACHE_PATH.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(merged, indent=2))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CACHE_PATH)
+
+
+def cache_key(rid: int, sha: str) -> str:
+    return f"{rid}:{sha}"
+
+
+# ---------------------------------------------------------------- markdown
+
+LIST_MARKER = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])\s")
+INDENTED = re.compile(r"^(?: {4}|\t)")
+
+
+def build_mask(text: str) -> bytearray:
+    """1 where content must NOT be rewritten (code, comments).
+
+    Over-masking is the dangerous direction: a masked image is never detected, so
+    the 'unresolvable path' guard cannot fire and the image is silently dropped.
+    Both the indented-code and inline-code rules below are deliberately narrow.
+    """
+    mask = bytearray(len(text))
+    lines: list[tuple[int, str]] = []
+    pos = 0
+    for line in text.splitlines(keepends=True):
+        lines.append((pos, line))
+        pos += len(line)
+    n = len(lines)
+
+    def mark(a: int, b: int) -> None:
+        for i in range(a, b):
+            mask[i] = 1
+
+    # --- fenced code
+    i = 0
+    while i < n:
+        start, line = lines[i]
+        m = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if m:
+            fence = m.group(1)
+            j = i + 1
+            while j < n and not re.match(
+                    rf"^ {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}\s*$", lines[j][1]):
+                j += 1
+            end = (lines[j][0] + len(lines[j][1])) if j < n else len(text)
+            mark(start, end)
+            i = j + 1
+            continue
+        i += 1
+
+    # --- indented code blocks, but NOT list-item continuations.
+    # A four-space-indented paragraph under "1. Step" is ordinary list content and
+    # is exactly what agents write; masking it swallowed real images.
+    i = 0
+    while i < n:
+        start, line = lines[i]
+        if mask[start] or not INDENTED.match(line) or not line.strip():
+            i += 1
+            continue
+        if i > 0 and lines[i - 1][1].strip():
+            i += 1
+            continue
+        in_list = False
+        k = i - 1
+        while k >= 0:
+            prev = lines[k][1]
+            if prev.strip():
+                if LIST_MARKER.match(prev):
+                    in_list = True
+                    break
+                if not INDENTED.match(prev):
+                    break
+            k -= 1
+        if in_list:
+            i += 1
+            continue
+        j = i
+        while j < n and (not lines[j][1].strip() or INDENTED.match(lines[j][1])):
+            j += 1
+        mark(start, lines[j][0] if j < n else len(text))
+        i = j
+
+    # --- inline code spans, single line only. A `.+?` with re.S let two stray
+    # backticks in prose mask everything between them.
+    for m in re.finditer(r"(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)", text):
+        if not mask[m.start()]:
+            mark(m.start(), m.end())
+
+    # --- html comments
+    for m in re.finditer(r"<!--.*?-->", text, re.S):
+        mark(m.start(), m.end())
+
+    return mask
+
+
+def audit_masked(text: str, mask: bytearray) -> list[str]:
+    """Report image syntax that masking excluded, so a masking bug is visible
+    rather than presenting as 'no local images to upload'."""
+    hidden = []
+    for m in re.finditer(r"!\[|<img\b", text):
+        if mask[m.start()]:
+            line = text.count("\n", 0, m.start()) + 1
+            hidden.append(f"line {line}: {text[m.start():m.start() + 60].splitlines()[0]}")
+    return hidden
+
+
+def _parse_destination(text: str, open_paren: int):
+    """Parse `(dest "title")` starting at open_paren.
+
+    Returns (dest, raw_start, raw_end, end) or None.  raw_start/raw_end delimit the
+    destination *as written in the source*, including any <> wrapper and backslash
+    escapes — the decoded `dest` is shorter than its source span, and using len(dest)
+    to slice the original text corrupted the file.
+    """
+    i = open_paren + 1
+    n = len(text)
+    while i < n and text[i] in " \t\n":
+        i += 1
+    if i >= n:
+        return None
+    if text[i] == "<":
+        raw_start = i
+        j = i + 1
+        buf = []
+        while j < n and text[j] != ">":
+            if text[j] == "\\" and j + 1 < n:
+                buf.append(text[j + 1]); j += 2; continue
+            if text[j] == "\n":
+                return None
+            buf.append(text[j]); j += 1
+        if j >= n:
+            return None
+        dest = "".join(buf)
+        i = j + 1
+        raw_end = i
+    else:
+        raw_start = i
+        depth = 0
+        buf = []
+        while i < n:
+            c = text[i]
+            if c == "\\" and i + 1 < n:
+                buf.append(text[i + 1]); i += 2; continue
+            if c in " \t\n":
+                break
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            buf.append(c); i += 1
+        dest = "".join(buf)
+        raw_end = i
+    # optional title
+    j = i
+    while j < n and text[j] in " \t\n":
+        j += 1
+    if j < n and text[j] in "\"'(":
+        close = {'"': '"', "'": "'", "(": ")"}[text[j]]
+        k = j + 1
+        while k < n and text[k] != close:
+            if text[k] == "\\":
+                k += 2; continue
+            k += 1
+        if k >= n:
+            return None
+        j = k + 1
+    while j < n and text[j] in " \t\n":
+        j += 1
+    if j >= n or text[j] != ")":
+        return None
+    return dest, raw_start, raw_end, j + 1
+
+
+class Ref:
+    __slots__ = ("start", "end", "dest", "kind")
+
+    def __init__(self, start, end, dest, kind):
+        self.start, self.end, self.dest, self.kind = start, end, dest, kind
+
+
+IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.I | re.S)
+SRC_ATTR_RE = re.compile(r"""\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.I)
+
+
+def find_refs(text: str, mask: bytearray) -> list[Ref]:
+    refs: list[Ref] = []
+    n = len(text)
+    i = 0
+    while True:
+        j = text.find("![", i)
+        if j < 0:
+            break
+        if mask[j] or (j > 0 and text[j - 1] == "\\"):
+            i = j + 2
+            continue
+        k, depth = j + 2, 1
+        while k < n and depth:
+            c = text[k]
+            if c == "\\":
+                k += 2; continue
+            if c == "[":
+                depth += 1
+            elif c == "]":
+                depth -= 1
+            k += 1
+        if depth:
+            i = j + 2
+            continue
+        if k < n and text[k] == "(":
+            parsed = _parse_destination(text, k)
+            if parsed:
+                dest, raw_start, raw_end, end = parsed
+                refs.append(Ref(raw_start, raw_end, dest, "md"))
+                i = end
+                continue
+        i = j + 2
+
+    for m in IMG_TAG_RE.finditer(text):
+        if mask[m.start()]:
+            continue
+        sm = SRC_ATTR_RE.search(m.group(0))
+        if not sm:
+            continue
+        val = next(g for g in sm.groups() if g is not None)
+        gi = next(i for i, g in enumerate(sm.groups(), 1) if g is not None)
+        start = m.start() + sm.start(gi)
+        refs.append(Ref(start, start + len(val), val, "html"))
+
+    refs.sort(key=lambda r: r.start)
+    return refs
+
+
+REF_DEF_RE = re.compile(r"^ {0,3}\[([^\]]+)\]:\s*(\S+)", re.M)
+SRCSET_RE = re.compile(r"\bsrcset\s*=", re.I)
+SOURCE_RE = re.compile(r"<source\b", re.I)
+
+
+def detect_unsupported(text: str, mask: bytearray) -> list[str]:
+    """Forms this tool does not rewrite. Left in place they become broken images,
+    so they are a hard error rather than a silent skip."""
+    bad = []
+    for m in REF_DEF_RE.finditer(text):
+        if mask[m.start()]:
+            continue
+        dest = m.group(2)
+        if not dest.lower().startswith(SKIP_SCHEMES):
+            line = text.count("\n", 0, m.start()) + 1
+            bad.append(f"line {line}: reference-style link definition "
+                       f"[{m.group(1)}]: {dest}")
+    for rx, label in ((SRCSET_RE, "srcset attribute"), (SOURCE_RE, "<source> element")):
+        for m in rx.finditer(text):
+            if not mask[m.start()]:
+                line = text.count("\n", 0, m.start()) + 1
+                bad.append(f"line {line}: {label}")
+    return bad
+
+
+SKIP_SCHEMES = ("http://", "https://", "data:", "mailto:", "//")
+
+
+def resolve_local(dest: str, base: Path, allow_root: Path) -> tuple[Path, str] | None:
+    """Return (resolved path, trailing fragment) or None if this destination is remote."""
+    raw = dest.strip()
+    if not raw or raw.lower().startswith(SKIP_SCHEMES):
+        return None
+    frag = ""
+    if "#" in raw:
+        raw, frag = raw.split("#", 1)
+        frag = "#" + frag
+    raw = urllib.parse.unquote(raw)
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.is_absolute():
+        raise Fail(f"absolute image path refused: {dest}\n"
+                   f"  render only publishes files beneath the document's directory. "
+                   f"Use --allow-root to widen deliberately.", EX_POLICY)
+    resolved = (base / p).resolve()
+    root = allow_root.resolve()
+    if not (resolved == root or root in resolved.parents):
+        raise Fail(f"image path escapes the allowed root: {dest}\n"
+                   f"  resolved: {resolved}\n  allowed:  {root}\n"
+                   f"  render only publishes files beneath the document's directory. "
+                   f"Use --allow-root to widen deliberately.", EX_POLICY)
+    return resolved, frag
+
+
+# ---------------------------------------------------------------- session assembly
+
+class Session:
+    """Everything needed to upload: credential, cookie jar, CSRF token, scrape page."""
+
+    def __init__(self, repo: str, profile_name: str, profile: dict, verbose: bool):
+        self.repo = repo
+        self.profile_name = profile_name
+        self.profile = profile
+        self.verbose = verbose
+        self.secret = load_credential(profile, profile_name)
+        self.http = Http(self.secret, verbose)
+        self.rid = repo_id(repo)
+        self.page = profile.get("scrape_page") or newest_pr_url(repo)
+        if not self.page:
+            raise Fail(
+                f"no page available to scrape a CSRF token from.\n"
+                f"  {repo} has no pull requests, and profile '{profile_name}' sets no "
+                f"scrape_page.\n"
+                f"  The token is session-bound, not repo-bound, so any pull request "
+                f"page you can read will do.\n"
+                f"  Fix: add \"scrape_page\": \"https://github.com/<owner>/<repo>/pull/<n>\" "
+                f"to the profile in {CONFIG_PATH}.", EX_USAGE)
+        self.csrf, page_ids = scrape_token(
+            self.http, self.page, profile.get("expected_login"))
+        if page_ids and self.rid not in page_ids and len(page_ids) == 1:
+            # Only meaningful when scraping the target repo's own page.
+            if self.page.lower().startswith(f"https://github.com/{repo}/"):
+                raise Fail(f"repository id mismatch: REST says {self.rid}, the page says "
+                           f"{page_ids}. Refusing to upload.")
+
+    def upload(self, path: Path, cache: dict) -> str:
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        key = cache_key(self.rid, sha)
+        hit = cache.get(key)
+        if hit and time.time() - hit.get("ts", 0) < CACHE_TTL:
+            if self.verbose:
+                print(f"  [cache] {path.name} -> {hit['href']}", file=sys.stderr)
+            return hit["href"]
+        href = upload_one(self.http, self.csrf, self.rid, path, self.page, self.verbose)
+        cache[key] = {"href": href, "ts": time.time(), "name": path.name}
+        return href
+
+
+# ---------------------------------------------------------------- commands
+
+def normalise_repo(repo: str) -> str:
+    repo = repo.strip().rstrip("/")
+    if repo.startswith("https://github.com/"):
+        repo = repo[len("https://github.com/"):]
+    parts = [p for p in repo.split("/") if p]
+    if len(parts) != 2:
+        raise Fail(f"--repo must be owner/name, got: {repo}", EX_USAGE)
+    # GitHub repo names are case-insensitive; normalising keeps profile globs and the
+    # scrape-page cross-check from depending on how the user typed it.
+    return "/".join(parts).lower()
+
+
+def do_render(args) -> int:
+    src = Path(args.file).resolve()
+    if not src.is_file():
+        raise Fail(f"no such file: {args.file}", EX_USAGE)
+    if not args.output and not args.in_place:
+        raise Fail("render needs an output target: pass -o FILE or --in-place. "
+                   "Refusing to guess.", EX_USAGE)
+
+    repo = normalise_repo(args.repo)
+    try:
+        raw_bytes = src.read_bytes()
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise Fail(f"{src} is not valid UTF-8: {e}", EX_USAGE) from None
+    base = src.parent
+    allow_root = Path(args.allow_root).resolve() if args.allow_root else base
+
+    mask = build_mask(text)
+    refs = find_refs(text, mask)
+
+    unsupported = detect_unsupported(text, mask)
+    if unsupported:
+        raise Fail("this document uses image forms the tool cannot rewrite:\n  "
+                   + "\n  ".join(unsupported)
+                   + "\n  Left as-is they would become broken images. Convert them to "
+                     "inline ![alt](path) or <img src=\"path\"> form.", EX_USAGE)
+
+    hidden = audit_masked(text, mask)
+    if hidden:
+        print("warning: image syntax found inside code blocks or comments and left "
+              "untouched:\n  " + "\n  ".join(hidden), file=sys.stderr)
+
+    todo: list[tuple[Ref, Path, str]] = []
+    missing: list[str] = []
+    for r in refs:
+        got = resolve_local(r.dest, base, allow_root)
+        if got is None:
+            continue
+        path, frag = got
+        if not path.is_file():
+            missing.append(f"{r.dest}  ->  {path}")
+            continue
+        todo.append((r, path, frag))
+
+    if missing:
+        raise Fail("these local image paths do not exist:\n  " + "\n  ".join(missing) +
+                   "\n  Refusing to render — a silently skipped image becomes a broken "
+                   "image in a PR.", EX_USAGE)
+
+    if not todo:
+        print(f"no local images to upload in {src.name}", file=sys.stderr)
+        if args.in_place:
+            return EX_OK
+        Path(args.output).write_bytes(raw_bytes)
+        return EX_OK
+
+    # Validate every file locally BEFORE touching a credential or the network.
+    # A bad file type should never cost a biometric prompt.
+    unique = sorted({p for _, p, _ in todo})
+    for p in unique:
+        data = p.read_bytes()
+        if not data:
+            raise Fail(f"{p.name}: file is empty", EX_POLICY)
+        if len(data) > MAX_BYTES:
+            raise Fail(f"{p.name}: {len(data)} bytes exceeds GitHub's "
+                       f"{MAX_BYTES // (1024 * 1024)}MB image cap", EX_POLICY)
+        sniff(data, p)
+
+    if args.dry_run:
+        # No credential has been loaded at this point and none will be: dry-run is
+        # the credential-free validation path, safe for unattended runs.
+        if getattr(args, "json", False):
+            print(json.dumps({
+                "repo": repo,
+                "would_publish": [
+                    {"file": str(p), "bytes": p.stat().st_size,
+                     "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                    for p in unique],
+                "count": len(unique),
+                "note": "uploading is publishing and cannot be undone; review these "
+                        "files for sensitive content before rendering for real",
+            }, indent=2))
+        else:
+            print(f"would upload {len(unique)} unique file(s) to {repo}:")
+            for p in unique:
+                print(f"  {p}")
+        return EX_OK
+
+    cfg = load_config()
+    pname, profile = resolve_profile(cfg, repo, args.profile)
+    if args.verbose:
+        print(f"  [profile] {pname}", file=sys.stderr)
+    sess = Session(repo, pname, profile, args.verbose)
+    cache = cache_load()
+
+    # Upload everything BEFORE writing anything. A half-rendered document is the
+    # exact failure this tool exists to prevent.
+    hrefs: dict[Path, str] = {}
+    try:
+        for idx, path in enumerate(unique):
+            if idx:
+                time.sleep(0.4)      # pacing: web endpoints, no documented rate limit
+            hrefs[path] = sess.upload(path, cache)
+            print(f"  uploaded {path.name}", file=sys.stderr)
+    finally:
+        cache_save(cache)      # keep every success, even on failure
+
+    out = []
+    last = 0
+    for r, path, frag in todo:
+        if r.start < last:
+            raise Fail(f"overlapping image references near offset {r.start}; "
+                       f"refusing to rewrite rather than emit a corrupted document")
+        out.append(text[last:r.start])
+        out.append(hrefs[path] + frag)
+        last = r.end
+    out.append(text[last:])
+    rendered = "".join(out)
+    marker = getattr(args, "marker", None)
+    rendered += (f"\n<!-- github-image-uploader: repo={repo} assets={len(hrefs)}"
+                 + (f" marker={marker}" if marker else "") + " -->\n")
+
+    if args.in_place:
+        bak = src.with_suffix(src.suffix + ".bak")
+        bak.write_bytes(raw_bytes)          # byte-faithful, preserves CRLF
+        tmp = src.with_suffix(src.suffix + f".{os.getpid()}.tmp")
+        tmp.write_bytes(rendered.encode("utf-8"))
+        os.replace(tmp, src)
+        dest_desc = f"{src} (backup at {bak.name})"
+    else:
+        Path(args.output).write_bytes(rendered.encode("utf-8"))
+        dest_desc = args.output
+
+    if args.json:
+        print(json.dumps({"repo": repo, "repository_id": sess.rid,
+                          "assets": [{"file": str(p), "href": h}
+                                     for p, h in hrefs.items()],
+                          "output": str(dest_desc)}, indent=2))
+    else:
+        print(f"rendered {len(hrefs)} image(s) into {dest_desc}")
+    return EX_OK
+
+
+def do_upload(args) -> int:
+    repo = normalise_repo(args.repo)
+    # Same confinement as render. Without it, `upload` under a standing permission
+    # rule is an unrestricted "publish any image on this machine" primitive.
+    root = Path(args.allow_root).resolve() if args.allow_root else Path.cwd().resolve()
+    paths = []
+    for f in args.file:
+        p = Path(f).resolve()
+        if not (p == root or root in p.parents):
+            raise Fail(f"refusing to upload a file outside the working tree: {f}\n"
+                       f"  resolved: {p}\n  allowed:  {root}\n"
+                       f"  Use --allow-root to widen this deliberately.", EX_POLICY)
+        if not p.is_file():
+            raise Fail(f"no such file: {f}", EX_USAGE)
+        data = p.read_bytes()
+        if not data:
+            raise Fail(f"{p.name}: file is empty", EX_POLICY)
+        if len(data) > MAX_BYTES:
+            raise Fail(f"{p.name}: {len(data)} bytes exceeds GitHub's "
+                       f"{MAX_BYTES // (1024 * 1024)}MB image cap", EX_POLICY)
+        sniff(data, p)
+        paths.append(p)
+    cfg = load_config()
+    pname, profile = resolve_profile(cfg, repo, args.profile)
+    sess = Session(repo, pname, profile, args.verbose)
+    cache = cache_load()
+    out = {}
+    try:
+        for p in paths:
+            out[str(p)] = sess.upload(p, cache)
+    finally:
+        cache_save(cache)
+    if args.json:
+        print(json.dumps({"repo": repo, "assets": out}, indent=2))
+    else:
+        for k, v in out.items():
+            print(f"{k}\t{v}")
+    return EX_OK
+
+
+TARGET_URL_RE = re.compile(
+    r"^https://github\.com/(?P<owner>[^/]+)/(?P<repo>[^/]+)/"
+    r"(?P<kind>pull|issues)/(?P<num>\d+)")
+
+
+def find_marked_comment(repo: str, num: str, marker: str, tok: str) -> int | None:
+    """Locate a previously posted comment carrying this marker, so re-runs edit in
+    place instead of stacking duplicates."""
+    needle = f"marker={marker} -->"
+    page = 1
+    while page <= 10:
+        try:
+            items = rest(f"/repos/{repo}/issues/{num}/comments?per_page=100&page={page}")
+        except Fail:
+            return None
+        if not items:
+            return None
+        for c in items:
+            if needle in (c.get("body") or ""):
+                return c["id"]
+        if len(items) < 100:
+            return None
+        page += 1
+    return None
+
+
+def do_attach(args) -> int:
+    """Render AND post, deriving the repo from the destination URL.
+
+    This is the only mode where the wrong-repo hazard is structurally impossible:
+    the repo the images are ACL'd to and the repo the markdown lands in come from
+    the same string.
+    """
+    m = TARGET_URL_RE.match(args.to.strip())
+    if not m:
+        raise Fail(f"--to must be a pull request or issue URL like "
+                   f"https://github.com/owner/repo/pull/123 or .../issues/45, "
+                   f"got: {args.to}", EX_USAGE)
+    repo = f"{m.group('owner')}/{m.group('repo')}".lower()
+    num = m.group("num")
+    is_pr = m.group("kind") == "pull"
+
+    if args.as_ in ("description", "review") and not is_pr:
+        raise Fail(f"--as {args.as_} only applies to pull requests; {args.to} is an "
+                   f"issue. Use --as comment.", EX_USAGE)
+    if args.as_ == "description" and not args.replace_body:
+        raise Fail(
+            "--as description REPLACES the entire body of the pull request, "
+            "discarding whatever is there (test plans, checklists, prior notes).\n"
+            "  If that is what you want, pass --replace-body as well.\n"
+            "  Otherwise use --as comment.", EX_USAGE)
+
+    ns = argparse.Namespace(**vars(args))
+    ns.repo = repo
+    ns.output = None
+    ns.in_place = False
+    ns.json = False
+    ns.dry_run = False
+    import tempfile
+    fd, tmp_name = tempfile.mkstemp(suffix=".giu-rendered.md")
+    os.close(fd)
+    tmp_out = Path(tmp_name)
+    try:
+        ns.output = str(tmp_out)
+        rc = do_render(ns)
+        if rc != EX_OK:
+            return rc
+        rendered = tmp_out.read_bytes().decode("utf-8")
+    finally:
+        tmp_out.unlink(missing_ok=True)
+
+    tok = rest_token()
+    if not tok:
+        raise Fail("posting needs a GitHub API token (GITHUB_TOKEN or 'gh auth login')",
+                   EX_AUTH)
+    if args.as_ == "description":
+        path, method, payload = f"/repos/{repo}/pulls/{num}", "PATCH", {"body": rendered}
+    elif args.as_ == "review":
+        path, method, payload = (f"/repos/{repo}/pulls/{num}/reviews", "POST",
+                                 {"body": rendered, "event": "COMMENT"})
+    else:
+        existing = (find_marked_comment(repo, num, args.marker, tok)
+                    if args.marker else None)
+        if existing:
+            print(f"  updating existing comment {existing} (marker={args.marker})",
+                  file=sys.stderr)
+            path, method = f"/repos/{repo}/issues/comments/{existing}", "PATCH"
+        else:
+            path, method = f"/repos/{repo}/issues/{num}/comments", "POST"
+        payload = {"body": rendered}
+
+    req = urllib.request.Request(
+        f"https://api.github.com{path}", method=method,
+        data=json.dumps(payload).encode(),
+        headers={"Authorization": f"Bearer {tok}",
+                 "Accept": "application/vnd.github+json",
+                 "Content-Type": "application/json",
+                 "User-Agent": "github-image-uploader"})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+            result = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise Fail(f"posting to {repo}#{num} failed ({e.code}): "
+                   f"{e.read()[:300].decode('utf-8', 'replace')}") from None
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise Fail(f"could not reach the GitHub API to post to {repo}#{num}: {e}\n"
+                   f"  The images were uploaded successfully; re-running will reuse "
+                   f"them from cache.") from None
+
+    print(f"posted to {result.get('html_url', repo + '#' + num)}")
+    return EX_OK
+
+
+def do_doctor(args) -> int:
+    ok = True
+
+    def check(label, fn):
+        nonlocal ok
+        try:
+            print(f"  {label:<44} {fn()}")
+        except Fail as e:
+            ok = False
+            print(f"  {label:<44} FAIL\n      {e}")
+
+    print("config")
+    check("config file", lambda: f"OK ({CONFIG_PATH})" if CONFIG_PATH.exists()
+          else f"using built-in defaults (no {CONFIG_PATH})")
+    cfg = load_config()
+    check("profiles parse", lambda: f"OK ({len(cfg['profiles'])} profile(s))")
+
+    if not args.repo:
+        print("\npass --repo owner/name to check credentials and the upload path")
+        return EX_OK if ok else EX_FAIL
+
+    repo = normalise_repo(args.repo)
+    print(f"\nrepo {repo}")
+    pname, profile = resolve_profile(cfg, repo, args.profile)
+    print(f"  {'profile selected':<44} {pname}")
+    check("github api token", lambda: "OK" if rest_token() else (_ for _ in ()).throw(
+        Fail("no GITHUB_TOKEN and 'gh auth token' failed", EX_AUTH)))
+    check("repository id", lambda: str(repo_id(repo)))
+
+    print("\ncredential")
+    secret = None
+    try:
+        secret = load_credential(profile, pname)
+        print(f"  {'cookie readable':<44} OK ({len(secret)} chars)")
+    except Fail as e:
+        ok = False
+        print(f"  {'cookie readable':<44} FAIL\n      {e}")
+
+    if secret:
+        print("\nsession")
+        http = Http(secret, args.verbose)
+        page = profile.get("scrape_page") or newest_pr_url(repo)
+        if not page:
+            ok = False
+            print(f"  {'scrape page':<44} FAIL\n      no PR in {repo} and no "
+                  f"scrape_page configured")
+        else:
+            print(f"  {'scrape page':<44} {page}")
+            check("csrf token", lambda: f"OK ({len(scrape_token(http, page, profile.get('expected_login'))[0])} chars)")
+
+    print()
+    return EX_OK if ok else EX_FAIL
+
+
+def do_profiles(args) -> int:
+    cfg = load_config()
+    dflt = cfg.get("default_profile")
+    for name, p in cfg["profiles"].items():
+        mark = " (default)" if name == dflt else ""
+        print(f"{name}{mark}")
+        print(f"  repos:          {', '.join(p.get('repos') or []) or '-'}")
+        print(f"  expected_login: {p.get('expected_login') or '-'}")
+        print(f"  scrape_page:    {p.get('scrape_page') or '(newest PR in target repo)'}")
+        cred = p.get("credential") or {}
+        src = []
+        if cred.get("env"):
+            src.append(f"env:{cred['env']}")
+        if cred.get("op"):
+            src.append(f"op:{(cred['op'] or {}).get('item')}")
+        print(f"  credential:     {' then '.join(src) or '-'}")
+    return EX_OK
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="github-image-uploader",
+        description="Attach images to GitHub PRs, comments and reviews.")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("render", help="rewrite local image paths in a markdown file")
+    r.add_argument("file")
+    r.add_argument("--repo", required=True, help="owner/name you will POST the result to")
+    r.add_argument("-o", "--output")
+    r.add_argument("--in-place", action="store_true")
+    r.add_argument("--profile")
+    r.add_argument("--json", action="store_true")
+    r.add_argument("--dry-run", action="store_true",
+                   help="validate locally and list what would publish; no credential "
+                        "is loaded and nothing is uploaded")
+    r.add_argument("--marker", help="stable key stamped into the output, so a later "
+                                    "attach can update in place")
+    r.add_argument("--allow-root", help="widen the path-confinement root (deliberate)")
+    r.set_defaults(fn=do_render)
+
+    u = sub.add_parser("upload", help="upload files, print URLs")
+    u.add_argument("file", nargs="+")
+    u.add_argument("--repo", required=True)
+    u.add_argument("--profile")
+    u.add_argument("--json", action="store_true")
+    u.add_argument("--allow-root", help="widen the path-confinement root (deliberate)")
+    u.set_defaults(fn=do_upload)
+
+    a = sub.add_parser("attach", help="render AND post, deriving the repo from the URL")
+    a.add_argument("file")
+    a.add_argument("--to", required=True, help="pull request or issue URL")
+    a.add_argument("--as", dest="as_", default="comment",
+                   choices=["comment", "description", "review"])
+    a.add_argument("--replace-body", action="store_true",
+                   help="required by --as description; replaces the entire PR body")
+    a.add_argument("--marker", help="stable key; re-running with the same marker edits "
+                                    "the existing comment instead of adding another")
+    a.add_argument("--profile")
+    a.add_argument("--allow-root")
+    a.set_defaults(fn=do_attach)
+
+    d = sub.add_parser("doctor", help="diagnose configuration and credentials")
+    d.add_argument("--repo")
+    d.add_argument("--profile")
+    d.set_defaults(fn=do_doctor)
+
+    p = sub.add_parser("profiles", help="list configured profiles")
+    p.set_defaults(fn=do_profiles)
+
+    args = ap.parse_args(argv)
+    try:
+        return args.fn(args)
+    except Fail as e:
+        print(f"error: {e}", file=sys.stderr)
+        return e.code
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return EX_FAIL
+    except Exception as e:                      # noqa: BLE001 - last resort
+        print(f"error: unexpected {type(e).__name__}: {e}\n"
+              f"  This is a bug. Re-run with --verbose and report it.",
+              file=sys.stderr)
+        return EX_FAIL
+
+
+if __name__ == "__main__":
+    sys.exit(main())

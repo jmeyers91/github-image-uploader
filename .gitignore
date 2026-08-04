@@ -1,0 +1,13 @@
+# Scraped GitHub pages contain CSRF tokens; header dumps contain _gh_sess cookies.
+# Never commit either. Redacted fixtures for unit tests must be generated deliberately.
+tests/probes/*.html
+tests/probes/h_*.txt
+tests/probes/*.log
+
+# Scratch documents used for manual testing
+tests/fixtures/work/
+*.bak
+*.giu-rendered.md
+
+__pycache__/
+*.pyc
