@@ -1,11 +1,11 @@
 # github-image-uploader
 
-Let AI coding agents put images into GitHub pull requests, comments, and reviews — the same
+Let AI coding agents put images into GitHub pull requests, comments, and reviews: the same
 result as a human dragging a file into the web UI, but as a command.
 
 Agents can already write a PR description, review a diff, or file a bug report. What they
 cannot do is show you anything. An agent that takes a screenshot proving a regression, or
-captures a failing UI state, has no way to get that image into the conversation — so the
+captures a failing UI state, has no way to get that image into the conversation, so the
 evidence ends up as a filesystem path nobody opens, or as a placeholder a human fills in by
 hand later. GitHub has no attachment API, and every workaround either breaks or makes your
 screenshots public.
@@ -14,7 +14,7 @@ This closes that gap: one command turns a markdown file full of local image path
 posted comment with the images inline.
 
 Working in Jira instead? [jira-image-uploader](https://github.com/jmeyers91/jira-image-uploader)
-is this tool's twin — same idea, far less nonsense, because Jira actually has an
+is this tool's twin: same idea, far less nonsense, because Jira actually has an
 attachments API.
 
 > **Unofficial.** GitHub has no public API for attachments. This drives the same endpoints
@@ -31,17 +31,17 @@ GitHub renders markdown images through its **camo** proxy, which fetches the ima
 | --- | --- | --- |
 | S3 / object storage / your own host | ✅ | ❌ camo fetches anonymously, so it must be public |
 | `raw.githubusercontent.com` on a private repo | ✅ | ❌ same reason |
-| Committing images into the repo | ✅ | ❌ not in PR bodies — only when viewing a file |
+| Committing images into the repo | ✅ | ❌ not in PR bodies, only when viewing a file |
 | Public bucket with unguessable URLs | ❌ | ✅ |
 | **GitHub's own attachment store** | ✅ | ✅ |
 
 Only the last one is both private and inline. Attachments are access-controlled to people
 who can read the repository, and GitHub mints a short-lived per-viewer signed URL at render
-time — no camo involved.
+time, with no camo involved.
 
 ## Install
 
-Requires Python 3.9+ (standard library only — no dependencies) and a GitHub API token via
+Requires Python 3.9+ (standard library only, no dependencies) and a GitHub API token via
 `GITHUB_TOKEN` or the [`gh` CLI](https://cli.github.com/).
 
 ```bash
@@ -53,7 +53,7 @@ github-image-uploader doctor
 ## Credentials
 
 The upload endpoints authenticate with a browser **`user_session` cookie**. A personal
-access token will not work — there is no token-based path.
+access token will not work; there is no token-based path.
 
 > ⚠️ **That cookie is more powerful than any PAT.** It is your logged-in browser session:
 > it can change your password, create tokens, and act across every organization you belong
@@ -95,7 +95,7 @@ Create `~/.github-image-uploader/config.json` (mode `0600`):
 **`env` requires `"allow_env": true`.** This gate is deliberate: when the credential comes
 from a password manager, unlocking it is a human checkpoint standing between an automated
 process and a permanent, irreversible upload. Exporting an environment variable should not
-be enough to remove that checkpoint — editing config should. Turn it on where you have
+be enough to remove that checkpoint; editing config should. Turn it on where you have
 consciously replaced the checkpoint with something else, such as a CI environment you
 control.
 
@@ -111,13 +111,13 @@ repo:
 ln -s "$PWD/claude/skill" ~/.claude/skills/github-images
 ```
 
-For other agent frameworks, `claude/skill/SKILL.md` is plain markdown — the guidance in it
-is what matters, not the packaging.
+For other agent frameworks, `claude/skill/SKILL.md` is plain markdown, and the guidance in
+it is what matters, not the packaging.
 
 The skill exists because three things about this tool are not discoverable by an agent, and
 each produces a silent failure:
 
-- **Uploading is permanent** — see below. An agent will cheerfully publish a screenshot
+- **Uploading is permanent** (see below). An agent will cheerfully publish a screenshot
   containing a token.
 - **Images are ACL'd to the repo they were uploaded against**, so an agent that uploads
   against the wrong repository produces images only it can see.
@@ -128,7 +128,7 @@ Give an agent the tool without the skill and you will hit all three.
 
 ### Unattended runs
 
-If an agent runs with nobody watching — an overnight job, a scheduled task — it should
+If an agent runs with nobody watching (an overnight job, a scheduled task), it should
 write its report with **local image paths and stop**. Publishing is a supervised step,
 because it is irreversible and because a human should have looked at the screenshots first.
 
@@ -139,7 +139,7 @@ github-image-uploader render --repo owner/repo report.md -o /dev/null --dry-run 
 ```
 
 That checks every path resolves and every file is a real image within the size cap, and
-prints exactly which files *would* be published — the list a human reviews before anything
+prints exactly which files *would* be published: the list a human reviews before anything
 becomes permanent.
 
 ## Usage
@@ -168,7 +168,7 @@ github-image-uploader doctor --repo owner/repo
 github-image-uploader profiles
 ```
 
-Write ordinary markdown with local paths — images where they belong:
+Write ordinary markdown with local paths, images where they belong:
 
 ```markdown
 ## Test failure
@@ -189,13 +189,13 @@ Exit codes: `0` ok · `1` upload/network · `2` usage/config · `3` auth · `4` 
 ## Publication is permanent
 
 **Uploading is publishing, and it cannot be undone.** Deleting the comment does *not*
-unpublish the asset — the image still resolves afterwards. There is no delete API.
+unpublish the asset; the image still resolves afterwards. There is no delete API.
 
 Two consequences worth designing around:
 
 - Check screenshots for secrets, tokens, credentials, personal data and URL parameters
   **before** rendering, not after posting. `render --dry-run --json` lists exactly which
-  files would be published, loads no credential, and uploads nothing — use it as the
+  files would be published, loads no credential, and uploads nothing, so use it as the
   review worklist.
 - Deferring the *post* does not defer publication. A job that renders at 2am and posts at
   9am published the images at 2am. Unattended jobs should write reports with local image
@@ -226,7 +226,7 @@ Defences, all on by default:
 - Absolute paths refused
 - Relative paths confined to the document's own directory, checked **after** symlink
   resolution
-- Content type determined by **magic bytes**, not file extension — PNG, JPEG, GIF and WebP
+- Content type determined by **magic bytes**, not file extension: PNG, JPEG, GIF and WebP
   only (SVG is rejected; GitHub does not accept it)
 - Size cap enforced locally before upload
 
@@ -246,14 +246,14 @@ Add a permission rule scoped to the binary:
 
 Understand what that grants: **any agent can then upload files to GitHub without asking
 you first**, permanently. It is reasonable only because of the path confinement described
-above — read that section before adding the rule, not after.
+above, so read that section before adding the rule, not after.
 
 ## How it works
 
 Four steps against `github.com` (not the REST API), with a browser User-Agent and a cookie
 jar updated from every response:
 
-1. **Scrape** a pull request page for the upload CSRF token — a hidden input with
+1. **Scrape** a pull request page for the upload CSRF token, a hidden input with
    `data-csrf="true"` and an `upload-policy` class. The token is bound to the session, not
    to a repository, so one scrape authorizes many uploads across many repositories.
 2. **`POST /upload/policies/assets`** with the `repository_id` (from the REST API, which is
@@ -263,7 +263,7 @@ jar updated from every response:
 4. **`PUT` the finalize URL** → a permanent
    `https://github.com/user-attachments/assets/<uuid>` URL.
 
-Step 1 is the fragile part. GitHub has already moved this token once — an older attribute
+Step 1 is the fragile part. GitHub has already moved this token once; an older attribute
 name documented in various blog posts no longer exists. When it moves again, the tool fails
 with an explicit message saying the markup changed rather than doing something silently
 wrong, and `doctor` isolates which step broke.
@@ -282,4 +282,4 @@ The offline suite needs no credentials and no network.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
